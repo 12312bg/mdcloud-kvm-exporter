@@ -318,7 +318,7 @@ func main() {
 	kvmDiskReadTime, kvmDiskWriteTime,
     )
 
-    conn, err := libvirt.NewConnect("qemu+tcp://127.0.0.1/system")
+    conn, err := libvirt.NewConnect("qemu+tcp://192.168.52.130/system")
     if err != nil {
         log.Fatal(err)
     }

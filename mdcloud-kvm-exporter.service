@@ -1,0 +1,16 @@
+[Unit]
+Description=MDCloud KVM Exporter (Prometheus)
+After=network.target libvirtd.service
+Wants=libvirtd.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/mdcloud-kvm-exporter
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

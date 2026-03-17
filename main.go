@@ -1,7 +1,9 @@
 package main
 
 import (
+    "context"
     "encoding/xml"
+    "fmt"
     "log"
     "net/http"
     "os/exec"
@@ -9,7 +11,6 @@ import (
     "strings"
     "sync"
     "time"
-    "fmt"
 
     "github.com/libvirt/libvirt-go"
     "github.com/prometheus/client_golang/prometheus"
@@ -98,6 +99,14 @@ var (
 
 var uuidSet sync.Map
 
+const dockerExecTimeout = 10 * time.Second
+
+func dockerExec(args ...string) ([]byte, error) {
+    ctx, cancel := context.WithTimeout(context.Background(), dockerExecTimeout)
+    defer cancel()
+    return exec.CommandContext(ctx, "docker", append([]string{"exec", "nova_libvirt"}, args...)...).Output()
+}
+
 /************************************************************
  *                   Guest CPU calc
  ************************************************************/
@@ -110,10 +119,15 @@ type CpuSample struct {
 
 var cpuSamples sync.Map
 
+type CpuTimeSample struct {
+    CpuTime uint64
+}
+
+var cpuTimeSamples sync.Map
+
 // 从 nova_libvirt 容器里执行 virsh domstats 获取 cpu.time + vcpu
 func readDomstatsCPU(uuid string) (cpuTime uint64, vcpus uint64, err error) {
-    out, err := exec.Command("docker", "exec", "nova_libvirt",
-        "virsh", "domstats", uuid).Output()
+    out, err := dockerExec("virsh", "domstats", uuid)
     if err != nil {
         return 0, 0, err
     }
@@ -191,8 +205,7 @@ func calcGuestCPUPercent(uuid string) (float64, error) {
  ************************************************************/
 
 func collectMemory() {
-    out, err := exec.Command("docker", "exec", "nova_libvirt",
-        "virsh", "list", "--uuid").Output()
+    out, err := dockerExec("virsh", "list", "--uuid")
 
     if err != nil {
         log.Println("UUID list error:", err)
@@ -207,8 +220,7 @@ func collectMemory() {
             continue
         }
 
-        statOut, err := exec.Command("docker", "exec", "nova_libvirt",
-            "virsh", "domstats", uuid, "--balloon").Output()
+        statOut, err := dockerExec("virsh", "domstats", uuid, "--balloon")
 
         if err != nil {
             continue
@@ -247,11 +259,20 @@ func collectCPU(dom libvirt.Domain) {
     uuid, _ := dom.GetUUIDString()
     uuidSet.Store(uuid, true)
 
-    cpuSecs := float64(info.CpuTime) / 1e9
-    kvmCpuTime.WithLabelValues(uuid).Add(cpuSecs)
     kvmCpuCores.WithLabelValues(uuid).Set(float64(info.NrVirtCpu))
 
-    // ⭐ 新增 Guest CPU%
+    // CPU time: delta mode (same pattern as disk/network)
+    prevRaw, ok := cpuTimeSamples.Load(uuid)
+    cpuTimeSamples.Store(uuid, CpuTimeSample{CpuTime: info.CpuTime})
+    if ok {
+        prev := prevRaw.(CpuTimeSample)
+        deltaNs := int64(info.CpuTime) - int64(prev.CpuTime)
+        if deltaNs > 0 {
+            kvmCpuTime.WithLabelValues(uuid).Add(float64(deltaNs) / 1e9)
+        }
+    }
+
+    // Guest CPU%
     guestCPU, err := calcGuestCPUPercent(uuid)
     if err == nil {
         kvmGuestCPUPercent.WithLabelValues(uuid).Set(guestCPU)
@@ -280,16 +301,29 @@ type DomainXML struct {
 var ifaceSamples sync.Map // key = uuid + ":" + dev
 
 func collectInterface(dom libvirt.Domain) {
-    xmlDesc, _ := dom.GetXMLDesc(0)
-    var d DomainXML
-    xml.Unmarshal([]byte(xmlDesc), &d)
+    xmlDesc, err := dom.GetXMLDesc(0)
+    if err != nil {
+        log.Println("获取网络 XML 失败:", err)
+        return
+    }
 
-    uuid, _ := dom.GetUUIDString()
+    var d DomainXML
+    if err := xml.Unmarshal([]byte(xmlDesc), &d); err != nil {
+        log.Println("XML 解析网络接口失败:", err)
+        return
+    }
+
+    uuid, err := dom.GetUUIDString()
+    if err != nil {
+        log.Println("获取 UUID 失败:", err)
+        return
+    }
 
     for _, iface := range d.Devices.Interfaces {
         dev := iface.Target.Dev
         stats, err := dom.InterfaceStats(dev)
         if err != nil {
+            log.Printf("InterfaceStats 失败 %s dev %s: %v", uuid, dev, err)
             continue
         }
 
@@ -444,12 +478,49 @@ func collectDisk(dom libvirt.Domain) {
 
 func collectAll(conn *libvirt.Connect) {
     collectMemory()
-    domains, _ := conn.ListAllDomains(0)
+    domains, err := conn.ListAllDomains(0)
+    if err != nil {
+        log.Println("ListAllDomains 失败:", err)
+        return
+    }
     for _, d := range domains {
         collectCPU(d)
         collectInterface(d)
         collectDisk(d)
     }
+}
+
+/************************************************************
+ *                   Libvirt Connection Management
+ ************************************************************/
+
+var (
+    connMu      sync.Mutex
+    libvirtConn *libvirt.Connect
+    libvirtURI  = "qemu+tcp://172.16.1.100/system"
+)
+
+func getConnection() (*libvirt.Connect, error) {
+    connMu.Lock()
+    defer connMu.Unlock()
+
+    if libvirtConn != nil {
+        alive, err := libvirtConn.IsAlive()
+        if err == nil && alive {
+            return libvirtConn, nil
+        }
+        log.Println("Libvirt 连接已断开，正在重连...")
+        libvirtConn.Close()
+        libvirtConn = nil
+    }
+
+    conn, err := libvirt.NewConnect(libvirtURI)
+    if err != nil {
+        return nil, fmt.Errorf("libvirt 重连失败: %w", err)
+    }
+    log.Println("Libvirt 连接已建立")
+    libvirtConn = conn
+    return libvirtConn, nil
 }
 
 /************************************************************
@@ -460,7 +531,7 @@ func main() {
     prometheus.MustRegister(
         kvmMemTotal, kvmMemUsed, kvmMemFree,
         kvmCpuCores, kvmCpuTime,
-        kvmGuestCPUPercent, // ⭐ 注册 guest CPU
+        kvmGuestCPUPercent,
         kvmIfaceRxBytes, kvmIfaceTxBytes,
         kvmDiskTotal, kvmDiskUsed, kvmDiskFree,
         kvmDiskReadBytes, kvmDiskWriteBytes,
@@ -468,12 +539,22 @@ func main() {
         kvmDiskReadTime, kvmDiskWriteTime,
     )
 
-    conn, err := libvirt.NewConnect("qemu+tcp://172.16.1.100/system")
+    // 验证初始连接
+    conn, err := getConnection()
     if err != nil {
         log.Fatal(err)
     }
+    _ = conn
 
     http.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+        conn, err := getConnection()
+        if err != nil {
+            log.Println("获取 libvirt 连接失败:", err)
+            // 连接失败时仍采集内存指标（不依赖 libvirt 连接）
+            collectMemory()
+            promhttp.Handler().ServeHTTP(w, r)
+            return
+        }
         collectAll(conn)
         promhttp.Handler().ServeHTTP(w, r)
     })

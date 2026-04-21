@@ -484,6 +484,10 @@ func collectAll(conn *libvirt.Connect) {
         return
     }
     for _, d := range domains {
+        state, _, err := d.GetState()
+        if err != nil || state != libvirt.DOMAIN_RUNNING {
+            continue
+        }
         collectCPU(d)
         collectInterface(d)
         collectDisk(d)
